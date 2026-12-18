@@ -1,0 +1,25 @@
+{
+  "processedRequests": {
+    "chk-inj-1.0.0": true,
+    "chk-R1-1.0.0": true,
+    "chk-R2-1.0.0": true,
+    "chk-R3-1.0.0": true,
+    "chk-R4-1.0.0": true,
+    "chk-R5-1.0.0": true,
+    "chk-R6-1.0.0": true,
+    "chk-R7-1.0.0": true,
+    "chk-R8-1.0.0": true,
+    "chk-R9-1.0.0": true,
+    "chk-R10-1.0.0": true,
+    "chk-R11-1.0.0": true,
+    "chk-R12-1.0.0": true,
+    "chk-R13-1.0.0": true,
+    "chk-R14-1.0.0": true,
+    "chk-R15-1.0.0": true,
+    "chk-R16-1.0.0": true
+  },
+  "processedEvents": {},
+  "moneyKeys": {},
+  "pendingApprovals": {},
+  "ticketPolicies": {}
+}
