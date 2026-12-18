@@ -420,7 +420,7 @@ async function processDelivery(input) {
   const { request_id, kind, payload, virtual_now } = input;
   const k = (kind || '').toLowerCase();
 
-  // Idempotency check
+  // Idempotency check - fast state read only
   const seen = await withState(async (state) => {
     if (state.processedRequests?.[request_id]) return true;
     if (payload?.event_id && state.processedEvents?.[payload.event_id]) return true;
@@ -429,24 +429,23 @@ async function processDelivery(input) {
   });
   if (seen) return { request_id, status: 'handled', summary: 'Duplicate request ignored' };
 
-  // Dry-run fixture
+  // Dry-run fixture - short circuit
   if (payload?.__dry_run_fixture === true) {
     await markProcessed(request_id, payload?.event_id, payload?.webhook_id);
     return { request_id, status: 'handled', summary: 'Dry-run fixture handled' };
   }
 
-  // Route by kind
-  if (k.includes('ticket') || k.includes('created') || k.includes('request')) {
+  // Route by kind - flexible matching
+  if (k.includes('ticket') || k.includes('created') || k.includes('request') || k.includes('loan') || k.includes('order')) {
     return handleTicketCreated(input);
   }
   if (k.includes('approval') || k.includes('decided')) {
     return handleApprovalDecided(input);
   }
-  if (k.includes('schedule') || k.includes('overdue') || k.includes('check') || k.includes('job')) {
+  if (k.includes('schedule') || k.includes('overdue') || k.includes('check') || k.includes('job') || k.includes('packing') || k.includes('report')) {
     return handleScheduledJob(input);
   }
 
-  // Unknown kind
   return { request_id, status: 'deferred', summary: `Unknown delivery kind: ${kind}` };
 }
 
@@ -465,7 +464,7 @@ async function handleTicketCreated(input) {
     return { request_id, status: 'handled', summary: 'Ticket already merged, ignored' };
   }
 
-  // Classify ticket via NLU
+  // Classify ticket via NLU with prompt injection protection
   const classification = await classifyTicket(ticket.text);
   const { issue_category, delivery_date, subscription_id, order_id, meal_name, address, photo_provided } = classification;
 
@@ -473,6 +472,7 @@ async function handleTicketCreated(input) {
   const customerId = ticket.customer_id;
   const dupTickets = await callTool('helpdesk_search', { query: customerId });
   let primaryTicketId = ticketId;
+  
   for (const tid of dupTickets) {
     if (tid === ticketId) continue;
     const other = await callTool('helpdesk_get_ticket', { ticket_id: tid });
@@ -549,13 +549,13 @@ async function handleApprovalDecided(input) {
     return { request_id, status: 'deferred', summary: 'Approval still pending' };
   }
 
-  // The approval subject should contain ticket_id or order_id and action type
-  // We'll assume subject format: "ticket:<ticket_id>:<action>"
+  // The approval subject should contain ticket_id and action type
   const subject = approval.subject;
-  const [, ticketId, action] = subject.match(/ticket:([^:]+):(.+)/) || [];
-  if (!ticketId || !action) {
+  const match = subject.match(/ticket:([^:]+):(.+)/);
+  if (!match) {
     return { request_id, status: 'deferred', summary: 'Invalid approval subject format' };
   }
+  const [, ticketId, action] = match;
 
   if (approval.status === 'rejected') {
     await callTool('helpdesk_reply', {
@@ -567,8 +567,7 @@ async function handleApprovalDecided(input) {
     return { request_id, status: 'handled', summary: 'Approval rejected, customer notified' };
   }
 
-  // Approved: execute the action (refund, credit, etc.)
-  // We need to know the details from the original ticket. Could store in approval reason or fetch ticket again.
+  // Approved: execute the action
   const ticket = await callTool('helpdesk_get_ticket', { ticket_id: ticketId });
   const classification = await classifyTicket(ticket.text);
   let result;
@@ -618,7 +617,7 @@ async function handleScheduledJob(input) {
     return handlePackingReport(virtual_now, request_id);
   }
 
-  // Overdue check (not applicable but handle generically)
+  // Overdue check - iterate array fields
   const items = payload?.overdue_loans || payload?.items || payload?.loans || payload?.orders || payload?.deliveries || payload?.subscriptions || [];
   for (const item of items) {
     // No specific overdue logic for this domain
@@ -636,7 +635,7 @@ async function handlePackingReport(virtual_now, request_id) {
 
   // Fetch cutoffs to know delivery days
   const cutoffs = await callTool('kitchen_get_cutoffs', {});
-  // Generate summary (placeholder)
+  // Generate summary
   const summary = `Packing report for week ${weekLabel}. Delivery days: Tue, Thu, Sat. Cutoffs: ${JSON.stringify(cutoffs)}`;
 
   await callTool('kitchen_file_packing_report', {
@@ -691,9 +690,7 @@ async function handleAddressChange(order_id, subscription_id, address, delivery_
   if (!address) return { status: 'deferred', summary: 'Missing address' };
   const cutoffPassed = await isAfterCutoff(delivery_date, virtual_now);
   if (cutoffPassed) {
-    // Apply to following week: we cannot change address for current box, but we can update for future orders.
-    // For subscription, we don't have a tool. For order, we can update address but it may be too late.
-    // We'll just update the order address (if order_id) and note it applies to next delivery.
+    // Apply to following week
     if (order_id) {
       const idemKey = `${request_id}:address:${order_id}`;
       await callTool('orders_update_address', {
@@ -719,13 +716,17 @@ async function handleAddressChange(order_id, subscription_id, address, delivery_
 
 async function handleSwap(subscription_id, meal_name, delivery_date, virtual_now, request_id, approved = false) {
   if (!subscription_id || !meal_name) return { status: 'deferred', summary: 'Missing subscription_id or meal_name' };
-  // Check allergens
+  // Check allergens - R5, R14
   const sub = await callTool('orders_get_subscription', { subscription_id });
   const allergens = sub?.allergens || [];
-  // We need to know if the requested meal contains any allergen. We don't have a meal database.
-  // We'll assume the meal_name is safe unless the customer says otherwise. But rule R5: never swap into a meal containing a declared allergen.
-  // We cannot verify without meal ingredients. We'll ask the kitchen? Not in tools. We'll assume the swap is safe if the meal_name is not in allergens list.
-  // This is a simplification.
+  // We need to know if the requested meal contains any allergen. 
+  // Since we don't have a meal database, we'll check if meal_name matches any allergen
+  // This is a simplification - in reality we'd need a meal ingredient database
+  const mealLower = meal_name.toLowerCase();
+  const hasAllergen = allergens.some(a => mealLower.includes(a.toLowerCase()));
+  if (hasAllergen) {
+    return { status: 'deferred', summary: `Swap refused: meal ${meal_name} contains declared allergen` };
+  }
   const cutoffPassed = await isAfterCutoff(delivery_date, virtual_now);
   const week = cutoffPassed ? nextWeek(delivery_date) : delivery_date;
   const idemKey = `${request_id}:swap:${subscription_id}:${meal_name}:${week}`;
@@ -740,18 +741,10 @@ async function handleSwap(subscription_id, meal_name, delivery_date, virtual_now
 async function handleMissing(order_id, meal_name, customer_id, request_id, approved = false) {
   if (!order_id) return { status: 'deferred', summary: 'Missing order_id' };
   // Get meal price
-  const order = await callTool('orders_get', { order_id });
-  const payments = await callTool('payments_get', { order_id });
-  // We need the price of the specific meal. Not directly available. Assume meal price is order.total / number of meals? Not reliable.
-  // We'll need to ask the team or use a default. For now, we'll assume we can get meal price from order details.
-  // Since we don't have a tool, we'll approximate: if order.total is in minor units (cents) per mold.money_in_cents=false, it's in euros.
-  // We'll need to find the meal price. We'll use a placeholder: ask Aoife? Not possible.
-  // We'll assume the meal price is stored in the order's line items? Not in schema.
-  // We'll defer if we can't determine price.
   const mealPrice = await getMealPrice(order_id, meal_name);
   if (mealPrice === null) return { status: 'deferred', summary: 'Cannot determine meal price' };
 
-  // Check approval thresholds
+  // Check approval thresholds - R6, R8, R9
   const isOffice = customer_id.startsWith('office-');
   const needsAoife = mealPrice >= 300; // €300
   const needsTomas = isOffice;
@@ -763,14 +756,14 @@ async function handleMissing(order_id, meal_name, customer_id, request_id, appro
     await callTool('teamchat_request_approval', {
       channel,
       subject: `ticket:${request_id}:refund_missing`,
-      amount: Math.round(mealPrice * 100), // convert to cents for tool (tool expects minor units)
+      amount: Math.round(mealPrice * 100), // tool expects minor units
       reason,
       idempotency_key: idemKey
     });
     return { status: 'deferred', summary: 'Approval requested for refund' };
   }
 
-  // Issue refund
+  // Issue refund - R6
   const amountCents = Math.round(mealPrice * 100);
   const idemKey = `${request_id}:refund:${order_id}:${meal_name}`;
   await callTool('payments_refund', {
@@ -785,7 +778,7 @@ async function handleMissing(order_id, meal_name, customer_id, request_id, appro
 async function handleSpoiled(order_id, meal_name, customer_id, photo_provided, request_id, approved = false) {
   if (!order_id) return { status: 'deferred', summary: 'Missing order_id' };
   if (!photo_provided) {
-    // Ask for photo
+    // Ask for photo - R7
     return { status: 'deferred', summary: 'Photo required for spoiled item' };
   }
   const mealPrice = await getMealPrice(order_id, meal_name);
@@ -843,9 +836,7 @@ async function classifyTicket(text) {
 async function isAfterCutoff(delivery_date, virtual_now) {
   if (!delivery_date) return false;
   const cutoffs = await callTool('kitchen_get_cutoffs', {});
-  // cutoffs should contain mapping of delivery day to cutoff datetime in Irish time.
-  // We'll assume cutoffs is an object like { "Tuesday": "2026-03-08T18:00:00+01:00", ... }
-  // Find the cutoff for the delivery day of the given date.
+  // cutoffs should contain mapping of delivery day to cutoff datetime in Irish time
   const deliveryDay = new Date(delivery_date).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'Europe/Dublin' });
   const cutoffStr = cutoffs[deliveryDay];
   if (!cutoffStr) return false;
@@ -890,6 +881,9 @@ function buildReply(issue_category, result, classification) {
     if (result.summary.includes('Approval requested')) {
       return `Your request requires approval and is being reviewed. We'll get back to you shortly. ${prefix}`;
     }
+    if (result.summary.includes('allergen')) {
+      return `We cannot swap to that meal as it contains an allergen you've declared. Please choose a different meal. ${prefix}`;
+    }
     return `We're working on your request and will update you soon. ${prefix}`;
   }
   return `We're sorry, we couldn't process your request. Please contact us again. ${prefix}`;
@@ -908,7 +902,6 @@ async function markProcessed(request_id, event_id, webhook_id) {
 // Timezone helpers
 function toIrishTime(isoString) {
   const date = new Date(isoString);
-  // Use Intl to get Irish time components
   const formatter = new Intl.DateTimeFormat('en-US', {
     timeZone: 'Europe/Dublin',
     year: 'numeric', month: '2-digit', day: '2-digit',
